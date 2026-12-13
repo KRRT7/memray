@@ -1,0 +1,1 @@
+Fix a crash, and stale Python frames in reported stacks, when an asyncio task is cancelled while a greenlet it spawned is paused (as SQLAlchemy's asyncio extension does when a query times out), or when tracking starts while ``gen.throw()`` is delegating to a generator.

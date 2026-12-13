@@ -207,6 +207,9 @@ class PythonStackTracker
         // Has the instruction offset been frozen?
         bool isFrozen() const;
 
+        // Is this the entry for the given (running) frame?
+        bool isFor(PyFrameObject* frame) const;
+
         // If we haven't already, register the held code object, saving its ID
         // and dropping our borrowed reference to the code object.
         void resolveCodeObjectId(Tracker& tracker);
@@ -274,7 +277,7 @@ class PythonStackTracker
     void pushLazilyEmittedFrame(const LazilyEmittedFrame& frame);
 
     int pushPythonFrame(PyFrameObject* frame);
-    void popPythonFrame();
+    void popPythonFrame(PyFrameObject* frame);
 
     static std::mutex s_mutex;
     static std::unordered_map<PyThreadState*, std::vector<LazilyEmittedFrame>> s_initial_stack_by_thread;
@@ -455,9 +458,15 @@ PythonStackTracker::handleTraceEvent(int what, PyFrameObject* frame)
     }
 
     if (what == PyTrace_CALL) {
+        if (d_stack && !d_stack->empty() && d_stack->back().isFor(frame)) {
+            // Already on our stack, from a greenlet switch that rebuilt it
+            // while gen.throw() had linked this generator into the frame
+            // chain (see popPythonFrame). Replace that entry with this one.
+            popPythonFrame(frame);
+        }
         pushPythonFrame(frame);
     } else if (what == PyTrace_RETURN) {
-        popPythonFrame();
+        popPythonFrame(frame);
     }
 }
 
@@ -498,17 +507,30 @@ PythonStackTracker::pushLazilyEmittedFrame(const LazilyEmittedFrame& frame)
 }
 
 void
-PythonStackTracker::popPythonFrame()
+PythonStackTracker::popPythonFrame(PyFrameObject* frame)
 {
     if (!d_stack || d_stack->empty()) {
         return;
     }
 
-    if (d_stack->back().isEmitted()) {
-        d_num_pending_pops += 1;
-        assert(d_num_pending_pops != 0);  // Ensure we didn't overflow.
-    }
-    d_stack->pop_back();
+    // The returning frame is normally on top of our stack, but not always.
+    // While gen.throw() delegates to the generator or coroutine that a
+    // generator is suspended in, it links each delegating generator into the
+    // frame chain without a call event. Each gets a call event only if the
+    // exception is thrown into it, and none if the throw is handled further
+    // in. A greenlet switch during the throw (SQLAlchemy's greenlet_spawn
+    // does one when its task is cancelled) rebuilds our stack from that
+    // chain, so it can hold generators that will never return on top of it.
+    // Pop them along with the returning frame: we must not keep borrowed
+    // references to frames that are no longer running. If the frame isn't on
+    // our stack at all, pop the top entry as we always have.
+    auto it = std::find_if(d_stack->rbegin(), d_stack->rend(), [frame](const auto& f) {
+        return f.isFor(frame);
+    });
+    auto first_popped = it == d_stack->rend() ? d_stack->end() - 1 : std::next(it).base();
+    d_num_pending_pops +=
+            std::count_if(first_popped, d_stack->end(), [](const auto& f) { return f.isEmitted(); });
+    d_stack->erase(first_popped, d_stack->end());
 }
 
 void
@@ -674,6 +696,12 @@ bool
 PythonStackTracker::LazilyEmittedFrame::isFrozen() const
 {
     return d_frame == nullptr;
+}
+
+bool
+PythonStackTracker::LazilyEmittedFrame::isFor(PyFrameObject* frame) const
+{
+    return d_frame != nullptr && d_frame == frame;
 }
 
 void
