@@ -1061,3 +1061,76 @@ class TestMmap:
         assert munmap_record is not None
         with pytest.raises(NotImplementedError):
             munmap_record.stack_trace()
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 11),
+    reason="gen.throw() links delegating generators into the frame chain from 3.11",
+)
+def test_tracking_started_while_gen_throw_delegates(tmp_path):
+    """Verify stacks when tracking starts while gen.throw() is delegating.
+
+    gen.throw() links each generator delegating with ``yield from`` into the
+    frame chain without a call event, and gives it one later only if the
+    exception reaches it. Our initial stack is built from that chain, so the
+    delegating generator must not end up on it twice.
+    """
+    # GIVEN
+    import subprocess
+    import textwrap
+
+    output = tmp_path / "test.bin"
+    subprocess_code = textwrap.dedent(
+        f"""
+        from memray import FileDestination
+        from memray import Tracker
+        from memray._test import MemoryAllocator
+
+        tracker = Tracker(destination=FileDestination({str(output)!r}))
+
+
+        def inner():
+            try:
+                yield
+            except ValueError:
+                tracker.__enter__()
+                raise
+
+
+        def outer():
+            try:
+                yield from inner()
+            finally:
+                allocator.valloc(1024 * 10)
+
+
+        def test():
+            gen = outer()
+            next(gen)
+            try:
+                gen.throw(ValueError)
+            except ValueError:
+                pass
+
+
+        allocator = MemoryAllocator()
+        test()
+        tracker.__exit__(None, None, None)
+        """
+    )
+
+    # WHEN
+    proc = subprocess.run([sys.executable, "-Xdev", "-c", subprocess_code], timeout=5)
+
+    # THEN
+    assert proc.returncode == 0
+    vallocs = [
+        record
+        for record in FileReader(output).get_allocation_records()
+        if record.allocator == AllocatorType.VALLOC
+    ]
+    assert len(vallocs) == 1
+    # No frames are hidden because a generator was on the stack when tracking
+    # started. The outer frame that gen.throw() linked in must appear once.
+    stack = [frame[0] for frame in vallocs[0].stack_trace()]
+    assert stack == ["valloc", "outer", "test", "<module>"]

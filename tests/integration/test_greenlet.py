@@ -264,3 +264,188 @@ def test_uninstall_profile_in_greenlet(tmpdir):
     child_tid = vallocs[0].tid
     main_tid = vallocs[1].tid
     assert child_tid != main_tid
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 11),
+    reason="gen.throw() links delegating generators into the frame chain from 3.11",
+)
+def test_greenlet_switch_while_gen_throw_delegates(tmpdir):
+    """Verify stacks when a greenlet switches while gen.throw() is delegating.
+
+    gen.throw() links each generator delegating with ``yield from`` into the
+    frame chain without a call event. A greenlet switch at that point rebuilds
+    our stack from that chain, and the delegating generators must not be left
+    on it once they stop running.
+    """
+    # GIVEN
+    output = Path(tmpdir) / "test.bin"
+    subprocess_code = textwrap.dedent(
+        f"""
+        import sys
+
+        import greenlet
+
+        from memray import Tracker
+        from memray._test import MemoryAllocator
+
+
+        def child():
+            main_greenlet.switch()
+
+
+        def inner():
+            worker = greenlet.greenlet(child)
+            worker.switch()
+            try:
+                yield
+            except ValueError:
+                # The worker dies with the exception and switches back here
+                # while gen.throw() is still delegating to this generator.
+                worker.throw(*sys.exc_info())
+
+
+        def middle():
+            try:
+                yield from inner()
+            finally:
+                allocator.valloc(1024 * 10)
+
+
+        def outer():
+            yield from middle()
+
+
+        def test():
+            gen = outer()
+            next(gen)
+            try:
+                gen.throw(ValueError)
+            except ValueError:
+                pass
+            allocator.valloc(1024 * 20)
+
+
+        allocator = MemoryAllocator()
+        main_greenlet = greenlet.getcurrent()
+        output = "{output}"
+
+        with Tracker(output):
+            test()
+        """
+    )
+
+    # WHEN
+    proc = subprocess.run([sys.executable, "-Xdev", "-c", subprocess_code], timeout=5)
+
+    # THEN
+    assert proc.returncode == 0
+    reader = FileReader(output)
+    records = list(reader.get_allocation_records())
+    vallocs = [
+        record
+        for record in filter_relevant_allocations(records)
+        if record.allocator == AllocatorType.VALLOC
+    ]
+
+    def stack(alloc):
+        return [frame[0] for frame in alloc.stack_trace()]
+
+    assert len(vallocs) == 2
+
+    # middle is shown once, and outer, which it's still delegating for, below it
+    assert stack(vallocs[0]) == ["valloc", "middle", "outer", "test", "<module>"]
+    assert vallocs[0].size == 10 * 1024
+
+    assert stack(vallocs[1]) == ["valloc", "test", "<module>"]
+    assert vallocs[1].size == 20 * 1024
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 11),
+    reason="gen.throw() links delegating generators into the frame chain from 3.11",
+)
+def test_greenlet_switch_in_cancelled_task(tmpdir):
+    """Verify stacks after a task is cancelled while its greenlet is paused.
+
+    This is what SQLAlchemy's asyncio support does when a query times out:
+    greenlet_spawn throws the CancelledError into the paused greenlet while
+    the task's coroutines are still delegating the throw to it.
+    """
+    # GIVEN
+    output = Path(tmpdir) / "test.bin"
+    subprocess_code = textwrap.dedent(
+        f"""
+        import asyncio
+        import sys
+
+        import greenlet
+
+        from memray import Tracker
+        from memray._test import MemoryAllocator
+
+
+        async def greenlet_spawn(fn):
+            # A minimal version of SQLAlchemy's greenlet_spawn
+            worker = greenlet.greenlet(fn, greenlet.getcurrent())
+            result = worker.switch()
+            while not worker.dead:
+                try:
+                    value = await result
+                except BaseException:
+                    result = worker.throw(*sys.exc_info())
+                else:
+                    result = worker.switch(value)
+            return result
+
+
+        def await_only(awaitable):
+            return greenlet.getcurrent().parent.switch(awaitable)
+
+
+        def query():
+            await_only(asyncio.sleep(10))
+
+
+        async def handler():
+            try:
+                await asyncio.wait_for(greenlet_spawn(query), 0.01)
+            except asyncio.TimeoutError:
+                pass
+
+
+        def after():
+            allocator.valloc(1024 * 10)
+
+
+        async def main():
+            await asyncio.gather(handler(), handler())
+            after()
+
+
+        allocator = MemoryAllocator()
+        output = "{output}"
+
+        with Tracker(output):
+            asyncio.run(main())
+        """
+    )
+
+    # WHEN
+    proc = subprocess.run([sys.executable, "-Xdev", "-c", subprocess_code], timeout=5)
+
+    # THEN
+    assert proc.returncode == 0
+    reader = FileReader(output)
+    records = list(reader.get_allocation_records())
+    vallocs = [
+        record
+        for record in filter_relevant_allocations(records)
+        if record.allocator == AllocatorType.VALLOC
+    ]
+
+    assert len(vallocs) == 1
+    stack = [frame[0] for frame in vallocs[0].stack_trace()]
+    assert stack[:3] == ["valloc", "after", "main"]
+    assert stack.count("_run_once") == 1
+    assert not {"handler", "greenlet_spawn", "wait_for"} & set(stack)
